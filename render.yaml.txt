@@ -1,0 +1,10 @@
+services:
+  - type: worker
+    name: telegram-work-bot
+    env: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python telegram_work_bot.py"
+    envVars:
+      - key: BOT_TOKEN
+        value: "8438236674:AAGANDa4MojtPIEhHLfiDLiAYd1HY9dAH9w"

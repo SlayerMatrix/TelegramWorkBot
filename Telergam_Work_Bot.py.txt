@@ -1,0 +1,270 @@
+import asyncio
+import sqlite3
+import pandas as pd
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import FSInputFile
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from openpyxl import load_workbook
+from openpyxl.styles import Font, Border, Side, Alignment
+
+# === Настройки ===
+import os
+API_TOKEN = os.getenv "8438236674:AAGANDa4MojtPIEhHLfiDLiAYd1HY9dAH9w"
+DB_NAME = "work_schedule.db"
+
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
+scheduler = AsyncIOScheduler()
+
+# === Подключение к БД ===
+conn = sqlite3.connect(DB_NAME, check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS employees (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS materials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE,
+    unit TEXT
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS work_volume (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    employee_id INTEGER,
+    material_id INTEGER,
+    volume REAL,
+    date TEXT
+)
+""")
+conn.commit()
+
+session_data = {}
+
+# === Команда /start ===
+@dp.message(Command("start"))
+async def start(message: types.Message):
+    await message.answer(
+        "👷 Привет! Я бот для учета посещаемости и выработки.\n\n"
+        "Доступные команды:\n"
+        "/add_employee — добавить сотрудника\n"
+        "/del_employee — удалить сотрудника\n"
+        "/list_employees — список сотрудников\n"
+        "/add_material — добавить материал\n"
+        "/del_material — удалить материал\n"
+        "/list_materials — список материалов\n"
+        "/add_work — добавить выработку\n"
+        "/production_report — Excel-отчет по выработке\n"
+    )
+
+# === Добавление сотрудника ===
+@dp.message(Command("add_employee"))
+async def add_employee(message: types.Message):
+    name = message.text.replace("/add_employee", "").strip()
+    if not name:
+        await message.answer("✏ Введи имя сотрудника: /add_employee Иванов", parse_mode="Markdown")
+        return
+    try:
+        cursor.execute("INSERT INTO employees (name) VALUES (?)", (name,))
+        conn.commit()
+        await message.answer(f"✅ Сотрудник {name} добавлен", parse_mode="Markdown")
+    except sqlite3.IntegrityError:
+        await message.answer("⚠ Такой сотрудник уже есть.")
+
+# === Удаление сотрудника ===
+@dp.message(Command("del_employee"))
+async def del_employee(message: types.Message):
+    name = message.text.replace("/del_employee", "").strip()
+    if not name:
+        await message.answer("✏ Укажи имя: /del_employee Иванов", parse_mode="Markdown")
+        return
+    cursor.execute("DELETE FROM employees WHERE name = ?", (name,))
+    conn.commit()
+    await message.answer(f"🗑 Сотрудник {name} удален (если существовал)", parse_mode="Markdown")
+
+# === Список сотрудников ===
+@dp.message(Command("list_employees"))
+async def list_employees(message: types.Message):
+    cursor.execute("SELECT name FROM employees")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.answer("👥 Сотрудников пока нет.")
+    else:
+        employees = "\n".join([f"- {r[0]}" for r in rows])
+        await message.answer(f"👥 Список сотрудников:\n{employees}")
+
+# === Добавление материала ===
+@dp.message(Command("add_material"))
+async def add_material(message: types.Message):
+    parts = message.text.replace("/add_material", "").strip().split()
+    if len(parts) < 2:
+        await message.answer("✏ Пример: /add_material Бетон м3", parse_mode="Markdown")
+        return
+    name, unit = parts[0], parts[1]
+    try:
+        cursor.execute("INSERT INTO materials (name, unit) VALUES (?, ?)", (name, unit))
+        conn.commit()
+        await message.answer(f"✅ Материал {name} ({unit}) добавлен", parse_mode="Markdown")
+    except sqlite3.IntegrityError:
+        await message.answer("⚠ Такой материал уже есть.")
+
+# === Удаление материала ===
+@dp.message(Command("del_material"))
+async def del_material(message: types.Message):
+    name = message.text.replace("/del_material", "").strip()
+    if not name:
+        await message.answer("✏ Укажи название: /del_material Бетон", parse_mode="Markdown")
+        return
+    cursor.execute("DELETE FROM materials WHERE name = ?", (name,))
+    conn.commit()
+    await message.answer(f"🗑 Материал {name} удален (если существовал)", parse_mode="Markdown")
+
+# === Список материалов ===
+@dp.message(Command("list_materials"))
+async def list_materials(message: types.Message):
+    cursor.execute("SELECT name, unit FROM materials")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.answer("📦 Материалы еще не добавлены.")
+    else:
+        text = "\n".join([f"- {r[0]} ({r[1]})" for r in rows])
+        await message.answer(f"📦 Материалы:\n{text}")
+
+# === Добавление выработки ===
+@dp.message(Command("add_work"))
+async def add_work(message: types.Message):
+    cursor.execute("SELECT id, name FROM employees")
+    employees = cursor.fetchall()
+    if not employees:
+        await message.answer("⚠ Нет сотрудников.")
+        return
+    kb = [
+        [types.InlineKeyboardButton(text=e[1], callback_data=f"emp_{e[0]}")]
+        for e in employees
+    ]
+    await message.answer("👷 Выбери сотрудника:", reply_markup=types.InlineKeyboardMarkup(inline_keyboard=kb))
+
+@dp.callback_query(F.data.startswith("emp_"))
+async def cb_choose_employee(callback: types.CallbackQuery):
+    emp_id = int(callback.data.split("_")[1])
+    cursor.execute("SELECT id, name, unit FROM materials")
+    materials = cursor.fetchall()
+    if not materials:
+        await callback.message.answer("⚠ Нет материалов.")
+        return
+    kb = [
+        [types.InlineKeyboardButton(text=f"{m[1]} ({m[2]})", callback_data=f"mat_{emp_id}_{m[0]}")]
+        for m in materials
+    ]
+    await callback.message.answer("📦 Выбери материал:", reply_markup=types.InlineKeyboardMarkup(inline_keyboard=kb))
+
+@dp.callback_query(F.data.startswith("mat_"))
+async def cb_choose_material(callback: types.CallbackQuery):
+    await callback.answer()
+    # callback.data имеет вид "mat_<emp_id>_<mat_id>"
+    _, emp_id_str, mat_id_str = callback.data.split("")
+    emp_id, mat_id = int(emp_id_str), int(mat_id_str)
+    user_id = callback.from_user.id
+    session_data[user_id] = {"emp_id": emp_id, "mat_id": mat_id}
+    await callback.message.answer("📏 Введи объем (например: 3.5). Введи /cancel чтобы отменить.")
+
+@dp.message(F.text.regexp(r"^\d+(\.\d+)?$"))
+async def set_volume(message: types.Message):
+    user_id = message.from_user.id
+    if user_id not in session_data:
+        return
+    volume = float(message.text)
+    emp_id = session_data[user_id]["emp_id"]
+    mat_id = session_data[user_id]["mat_id"]
+    cursor.execute(
+        "INSERT INTO work_volume (employee_id, material_id, volume, date) VALUES (?, ?, ?, ?)",
+        (emp_id, mat_id, volume, datetime.now().strftime("%Y-%m-%d"))
+    )
+    conn.commit()
+    del session_data[user_id]
+    await message.answer("✅ Выработка успешно добавлена.")
+
+# === Excel-отчет ===
+@dp.message(Command("production_report"))
+async def production_report(message: types.Message):
+    parts = message.text.split(maxsplit=1)
+    period = parts[1].lower() if len(parts) > 1 else "day"
+
+    today = datetime.now()
+    if period == "week":
+        start_date = today - timedelta(days=7)
+    elif period == "month":
+        start_date = today - timedelta(days=30)
+    else:
+        start_date = today - timedelta(days=1)
+
+    query = '''
+        SELECT m.name AS Материал, m.unit AS ЕдИзм, w.volume AS Объем, w.date AS Дата
+        FROM work_volume w
+        JOIN materials m ON m.id = w.material_id
+        WHERE date(w.date) >= date(?)
+        ORDER BY w.date DESC, m.name
+    '''
+    df = pd.read_sql_query(query, conn, params=(start_date.strftime("%Y-%m-%d"),))
+    if df.empty:
+        await message.answer("⚠ Нет данных за выбранный период.")
+        return
+
+    totals = df.groupby(['Материал', 'ЕдИзм'], as_index=False)['Объем'].sum()
+    totals['Дата'] = ""
+    totals['Материал'] = totals['Материал'].apply(lambda x: f"Итого {x}")
+    empty_row = pd.DataFrame([{"Материал": "", "ЕдИзм": "", "Объем": "", "Дата": ""}])
+    final_df = pd.concat([df, empty_row, totals], ignore_index=True)
+
+    filename = f"production_report_{period}_{today.strftime('%Y%m%d')}.xlsx"
+    final_df.to_excel(filename, index=False)
+
+    wb = load_workbook(filename)
+    ws = wb.active
+    bold_font = Font(bold=True)
+    thin_border = Border(left=Side(style="thin"), right=Side(style="thin"),
+                         top=Side(style="thin"), bottom=Side(style="thin"))
+    for row in ws.iter_rows(min_row=1, max_col=4, max_row=ws.max_row):
+        for cell in row:
+            cell.alignment = Alignment(vertical="center", horizontal="center")
+            cell.border = thin_border
+    for cell in ws[1]:
+        cell.font = bold_font
+    for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+        if str(row[0].value).startswith("Итого"):
+            for c in row:
+                c.font = bold_font
+    for col in ws.columns:
+        max_len = max(len(str(c.value)) if c.value else 0 for c in col)
+        ws.column_dimensions[col[0].column_letter].width = max_len + 4
+    wb.save(filename)
+
+    await message.answer_document(FSInputFile(filename), caption=f"📊 Отчет по выработке за {period}")
+
+# === Напоминания ===
+async def reminder_absent():
+    await bot.send_message(chat_id="914140138", text="⏰ Напомни отметить отсутствующих!")
+
+async def reminder_report():
+    await bot.send_message(chat_id="914140138", text="📋 Время заполнить отчет по выработке!")
+
+scheduler.add_job(reminder_absent, "cron", hour=12, minute=0)
+scheduler.add_job(reminder_report, "cron", hour=18, minute=0)
+
+# === Запуск ===
+async def main():
+    scheduler.start()
+    print("✅ Telegram_work_bot запущен")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
